@@ -216,11 +216,12 @@ class ONNXInferenceEngine:
         }
 
         # 2. Get the limit dynamically (default to 2000 if not specified)
-        # Using string value of enum if available
-        chem_str = str(getattr(sensor, "chemistry", "NMC"))
+        # Extract enum .value cleanly so ChemistryType.NA_ION -> "Na-ion"
+        chem_obj = getattr(sensor, "chemistry", "NMC")
+        chem_str = chem_obj.value if hasattr(chem_obj, "value") else str(chem_obj)
         if chem_str.startswith("ChemistryType."):
-            chem_str = chem_str.split(".")[1]
-            
+            chem_str = chem_str.split(".", 1)[1]
+
         max_cycle_limit = CHEMISTRY_LIMITS.get(chem_str, SHORTHAND_MAP.get(chem_str, 2000))
 
         # 3. Absolute Failsafes (Physical Safety Bounds)
@@ -306,10 +307,11 @@ class ONNXInferenceEngine:
         CHEMISTRY_LIMITS = {"LiNiMnCoO2": 2000, "LiNiCoAlO2": 1500, "LiFePO4": 6000, "Na-ion": 3000}
         SHORTHAND_MAP = {"NMC": 2000, "NCA": 1500, "LFP": 6000, "Na-ion": 3000}
 
-        chem_str = str(getattr(last_sensor, "chemistry", "NMC"))
+        chem_obj = getattr(last_sensor, "chemistry", "NMC")
+        chem_str = chem_obj.value if hasattr(chem_obj, "value") else str(chem_obj)
         if chem_str.startswith("ChemistryType."):
-            chem_str = chem_str.split(".")[1]
-            
+            chem_str = chem_str.split(".", 1)[1]
+
         max_cycle_limit = CHEMISTRY_LIMITS.get(chem_str, SHORTHAND_MAP.get(chem_str, 2000))
 
         is_nmc = chem_str in ["NMC", "LiNiMnCoO2"]

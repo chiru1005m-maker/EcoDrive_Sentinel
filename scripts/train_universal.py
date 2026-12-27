@@ -149,6 +149,62 @@ class UniversalBatteryDataset(Dataset):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Leak-Free Chronological Block Split
+# ══════════════════════════════════════════════════════════════════════════════
+def build_chronological_split(
+    n_total: int,
+    val_ratio: float = VAL_RATIO,
+    gap: int = SEQUENCE_LEN,
+    max_samples: int = 0,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build a strict non-overlapping chronological block split with a gap buffer.
+
+    universal_battery_master.npy concatenates windowed tensors without cell IDs,
+    so adjacent windows can overlap up to (SEQUENCE_LEN - 1) timesteps. Placing
+    a `gap` buffer between the train block and the val block guarantees zero
+    window overlap and zero boundary leakage across splits.
+    """
+    if n_total <= gap + 2:
+        raise ValueError(
+            f"Dataset too small ({n_total} windows) for leak-free split with gap={gap}."
+        )
+
+    val_size = max(1, int(n_total * val_ratio))
+    train_end = n_total - val_size - gap
+    if train_end < 1:
+        raise ValueError(
+            f"Invalid split: n_total={n_total}, val_size={val_size}, gap={gap} leaves no train windows."
+        )
+
+    train_pool = np.arange(0, train_end, dtype=np.int64)
+    val_pool = np.arange(train_end + gap, n_total, dtype=np.int64)
+
+    use_cap = max_samples > 0 and max_samples < (len(train_pool) + len(val_pool))
+    if use_cap:
+        rng = np.random.default_rng(seed)
+        target_val = max(1, int(round(max_samples * val_ratio)))
+        target_val = min(target_val, len(val_pool))
+        target_train = min(max_samples - target_val, len(train_pool))
+        train_idx = np.sort(rng.choice(train_pool, target_train, replace=False))
+        val_idx = np.sort(rng.choice(val_pool, target_val, replace=False))
+    else:
+        train_idx = train_pool
+        val_idx = val_pool
+
+    # Hard leakage invariants
+    assert len(train_idx) > 0 and len(val_idx) > 0, "Train/val split must be non-empty"
+    assert int(train_idx.max()) + gap <= int(val_idx.min()), (
+        f"Temporal gap violated: max(train)={int(train_idx.max())}, "
+        f"min(val)={int(val_idx.min())}, required gap={gap}"
+    )
+    assert len(np.intersect1d(train_idx, val_idx)) == 0, "Train/val index overlap detected!"
+
+    return train_idx, val_idx
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Training Engine
 # ══════════════════════════════════════════════════════════════════════════════
 def run_training() -> None:
@@ -164,35 +220,33 @@ def run_training() -> None:
     # ── Dataset & split ───────────────────────────────────────────────────
     logger.info("Mapping master tensor (mmap)...")
 
-    # Determine working index set (full or capped)
+    # Determine strict non-overlapping chronological block split with gap=SEQUENCE_LEN
     probe = np.load(MASTER_NPY, mmap_mode="r")
     N_total = probe.shape[0]
     del probe
 
+    train_idx, val_idx = build_chronological_split(
+        n_total=N_total,
+        val_ratio=VAL_RATIO,
+        gap=SEQUENCE_LEN,
+        max_samples=MAX_SAMPLES,
+        seed=42,
+    )
+    train_size = len(train_idx)
+    val_size = len(val_idx)
     use_cap = MAX_SAMPLES > 0 and MAX_SAMPLES < N_total
     if use_cap:
-        rng = np.random.default_rng(42)
-        working_indices = rng.choice(N_total, MAX_SAMPLES, replace=False)
-        working_indices.sort()    # sorted → sequential disk access = faster mmap
         logger.info(
-            f"MAX_SAMPLES cap active: using {MAX_SAMPLES:,} / {N_total:,} windows "
-            f"({MAX_SAMPLES/N_total*100:.1f}% of full dataset)"
+            f"MAX_SAMPLES cap active: using {train_size + val_size:,} / {N_total:,} windows "
+            f"({(train_size + val_size)/N_total*100:.1f}% of full dataset)"
         )
     else:
-        working_indices = np.arange(N_total)
         logger.info(f"Using full dataset: {N_total:,} windows")
-
-    N = len(working_indices)
-    val_size   = max(1, int(N * VAL_RATIO))
-    train_size = N - val_size
-
-    # Shuffle and split indices
-    rng2 = np.random.default_rng(0)
-    shuffled = rng2.permutation(N)
-    train_idx = working_indices[shuffled[:train_size]]
-    val_idx   = working_indices[shuffled[train_size:]]
-    train_idx.sort()   # sorted for mmap locality
-    val_idx.sort()
+    logger.info(
+        f"Leak-free chronological split (gap={SEQUENCE_LEN}): "
+        f"train=[{int(train_idx.min())}..{int(train_idx.max())}] ({train_size:,}), "
+        f"val=[{int(val_idx.min())}..{int(val_idx.max())}] ({val_size:,}), overlap=0"
+    )
 
     train_ds = UniversalBatteryDataset(MASTER_NPY, indices=train_idx)
     val_ds   = UniversalBatteryDataset(MASTER_NPY, indices=val_idx)

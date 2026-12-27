@@ -39,10 +39,6 @@ from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
-import onnx
-from onnx import TensorProto
-from onnx.helper import make_tensor_value_info
-
 from src.core.config import (
     DATA_DIR,
     MODEL_DIR,
@@ -413,6 +409,7 @@ def export_to_onnx(
             verbose=False,
         )
 
+    import onnx
     onnx_model = onnx.load(str(output_path))
     
     # Inject Scaler parameters as metadata

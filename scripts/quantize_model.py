@@ -25,14 +25,13 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.onnx
-import onnx
 from loguru import logger
 from rich import print as rprint
 from rich.panel import Panel
 from rich.table import Table
 
 # ── Project path setup ───────────────────────────────────────
-PROJECT_ROOT = Path(__file__).parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.core.config import MODEL_DIR, ONNX_DIR, settings
@@ -146,6 +145,7 @@ def export_onnx(model: CNN_LSTM_Regressor, latency_ms: float) -> Path:
         )
 
     # ── Attach EU Battery Passport + Quantization metadata ──
+    import onnx
     onnx_model = onnx.load(str(ONNX_OUT))
 
     metadata = {

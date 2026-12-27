@@ -56,11 +56,11 @@
 
 The system is designed to run **entirely air-gapped** on edge hardware, utilizing three dedicated compute units simultaneously:
 
-| Compute Unit | Hardware | Workload | Latency |
-|---|---|---|---|
-| **NPU** | AMD Ryzen AI 8645HS (XDNA) | CNN-LSTM RUL inference | < 15 ms |
-| **GPU** | NVIDIA RTX 3050 (6 GB VRAM) | Llama 3 diagnostic reasoning | 2–8 s |
-| **CPU** | Ryzen 5 8645HS | LangGraph orchestration, MongoDB I/O | < 1 ms |
+| **Compute** | Target Edge Profile | Verified Local CPU |
+|---|---|---|
+| **ML Inference** | `onnx/cnn_lstm_universal_quantized.onnx` (AMD Ryzen AI XDNA via VitisAI when driver installed) | **1.18 ms** mean CPU (ONNX Runtime) |
+| **LLM Diagnostics** | Ollama Llama 3 (local GPU when running) | Optional local service (`localhost:11434`) |
+| **Orchestration** | LangGraph state machine, FastAPI backend (`:8000`), static web dashboard (`:8081`) | Verified handlers |
 
 ```
 Sensor Telemetry --> CNN-LSTM (NPU) --> LangGraph Router --> Audit Log
@@ -143,7 +143,7 @@ flowchart TD
     end
 
     subgraph "Phase 2: Advanced Inference Node [AMD NPU]"
-        CNN["1D Dilated CNN-LSTM<br/>+ Spatial Attention<br/>[Ryzen AI XDNA NPU]"]:::ml
+        CNN["CNN_LSTM_Regressor<br/>(1,030,593 params, d=1,2,4)<br/>[ONNX Runtime / VitisAI NPU]"]:::ml
         FE --> CNN
     end
 
@@ -184,7 +184,7 @@ flowchart TD
     subgraph "Phase 4: Audit & Presentation Layer"
         AUDIT("audit_node<br/>EU Battery Passport"):::audit
         API{{"FastAPI Server<br/>(REST Endpoints)"}}:::api
-        DASH[["Next.js Dashboard<br/>(Fleet Monitoring)"]]:::api
+        DASH[["Web Dashboard<br/>(FastAPI Static UI, :8081)"]]:::api
         
         RANGE --> AUDIT
         AUDIT --> API
@@ -496,41 +496,37 @@ This enables **proactive derating alerts** before the BMS enforces hard power li
 
 **Module:** `predictive_core.py`
 
-#### Neural Architecture: 1D Dilated Convolutional CNN-LSTM
+#### Neural Architecture: `CNN_LSTM_Regressor` (1,030,593 Parameters)
 
-The architecture has been evolved from a standard CNN-LSTM to a **1D Dilated Convolutional CNN-LSTM**. Standard `kernel_size=3` convolutions have a receptive field limited to 3 time steps per layer. By introducing **dilated convolutions** (dilation rates of 1, 2, 4), the network captures **long-range temporal dependencies** spanning up to 21 time steps without increasing parameter count — critical for modelling the **'capacity regeneration' effect**, where battery capacity temporarily recovers after rest periods before resuming its decline.
-
-This architectural change reduces **RUL prediction error by up to 14%** on the NASA/CALCE validation split compared to the non-dilated baseline (validated via GroupShuffleSplit with cosine annealing LR and HuberLoss).
+Implemented in `src/core/predictive_core.py`, the model combines **3 dilated 1D convolution layers** (dilation rates `1, 2, 4`, `kernel_size=3`, channels `64 -> 128 -> 128`, BatchNorm, bounded `Hardtanh` activations, and a `1x1` residual projection) with a **2-layer LSTM** (`hidden_size=256`, `dropout=0.2`) and a regression head (`256 -> 128 -> 1`, `ReLU`).
 
 ```
 Input (batch, 30, 5)
     ↓
-[DilatedConv1D(d=1) → BN → Hardtanh → Dropout]
-[DilatedConv1D(d=2) → BN → Hardtanh → Dropout]   (+ Residual Skip)
-[DilatedConv1D(d=4) → BN → Hardtanh]
+[Conv1d(d=1, 5→64) → BN → Hardtanh → Dropout]
+[Conv1d(d=2, 64→128) → BN → Hardtanh → Dropout]   (+ 1×1 Residual Skip)
+[Conv1d(d=4, 128→128) → BN → Hardtanh]
     ↓
-[Spatial Attention Layer]
-    ↓
-[LSTM (hidden=256, layers=2, dropout=0.2)]
+[LSTM (input=128, hidden=256, layers=2, dropout=0.2)]
     ↓
 [Linear(256→128) → ReLU → Dropout → Linear(128→1) → ReLU]
     ↓
-Predicted RUL (cycles)
+Predicted Normalized RUL ∈ [0, 1]
 ```
 
-#### Spatial Attention Mechanism
+#### Preprocessing, Loss, and Leak-Free Splitting
 
-A lightweight **channel-wise attention layer** is placed between the dilated CNN stack and the LSTM. It learns to focus on critical **degradation 'knee points'** — the inflection in the capacity curve where linear aging transitions to accelerated non-linear fade. Validated on both the **NASA PCoE** (B0005–B0018) and **CALCE** (CS2/CX2) datasets, the attention weights consistently peak at time steps corresponding to the 85–90% capacity retention threshold, confirming the model's ability to identify the electrochemical onset of rapid degradation.
+- **Feature Extraction:** `FeatureEngine` (`src/core/feature_engine.py`) extracts `voltage_drop`, `avg_temperature`, `capacity_fade`, `internal_resistance_proxy`, and `charge_time_delta`, standardized with `StandardScaler` in evaluation/feature pipelines. `BatterySequenceDataset` uses bounded heuristic min-max scaling over `[voltage, current, temperature, cycle_number, voltage_delta]`.
+- **Loss Function:** `nn.HuberLoss` (`delta=0.1` in `scripts/train_universal.py` for `[0, 1]` targets; `delta=10.0` in `src/core/predictive_core.py`).
+- **Train/Val Split:** Cell-level `GroupShuffleSplit` (80/20 on `battery_id`, zero cell overlap) in `predictive_core.py` and `evaluate_accuracy.py`; strict non-overlapping chronological block split with a `30`-step gap buffer (`build_chronological_split`) in `scripts/train_universal.py`.
+- **Quantization:** Post-training INT8 static QDQ quantization via `vai_q_onnx` (`scripts/quantize_model.py` / `scripts/train_universal.py`), producing `onnx/cnn_lstm_universal_quantized.onnx` (**3.73 MB / 3,730.16 KB**).
 
-#### Design Choices for NPU Compatibility
+#### Design Choices for Edge & NPU Compatibility
 
-- **Hardtanh** instead of ReLU in CNN layers → bounded activations for INT8 fidelity
-- **Dilated convolutions** → expanded receptive field without pooling (preserves temporal resolution on NPU)
-- **Static input shape** → no dynamic axes in ONNX export (required by Vitis-AI)
-- **Residual skip-connection** → stabilizes gradient flow over long sequences
-- **Attention post-CNN, pre-LSTM** → softmax computed at reduced dimensionality, minimising INT8 precision loss
-
-**Training features:** GroupShuffleSplit (80/20, battery-aware), cosine annealing LR, early stopping, HuberLoss.
+- **Hardtanh** instead of ReLU in CNN layers → bounded activations for quantization fidelity
+- **Dilated convolutions** → expanded receptive field without pooling
+- **Static input shape `(1, 30, 5)`** → no dynamic axes in ONNX export (required by Vitis-AI)
+- **Residual skip-connection** → stabilizes gradient flow over 30-step sequences
 
 ---
 
@@ -710,36 +706,57 @@ The `range_estimation_node` in the LangGraph state machine consumes the CNN-LSTM
 
 ---
 
-### Phase 4 — Validation & Deployment
+### Phase 4 — Verified Validation & Performance Benchmarks
 
-| Validation | Result |
+All model footprint, latency, and chemistry accuracy numbers below are measured directly from the repository artifacts on CPU (`ONNX Runtime`, `batch_size=1`, input shape `(1, 30, 5)`):
+
+| Metric | Verified Value | Artifact / Command |
+|---|---|---|
+| **Architecture Parameters** | **1,030,593** trainable params | `CNN_LSTM_Regressor` (`src/core/predictive_core.py`) |
+| **Loss Function** | `nn.HuberLoss` (`delta=0.1` / `10.0`) | `scripts/train_universal.py`, `src/core/predictive_core.py` |
+| **PyTorch Checkpoint Size** | **4,039.18 KB** (`best_val_mae=0.002712`) | `models/cnn_lstm_universal.pt` |
+| **ONNX FP32 Model Size** | **4,036.67 KB** (+ `.data` **4,025.25 KB**) | `onnx/cnn_lstm_universal.onnx` |
+| **ONNX Quantized Size (INT8 QDQ)** | **3.73 MB / 3,730.16 KB** | `onnx/cnn_lstm_universal_quantized.onnx` (`vai_q_onnx` PTQ) |
+| **CPU Inference Latency (Quantized ONNX)** | **1.18 ms** mean (`1.09 ms` median, `1.77 ms` p95) | 50-run `CPUExecutionProvider` benchmark |
+| **CPU Inference Latency (FP32 ONNX)** | **1.20 ms** mean (`1.09 ms` median, `2.16 ms` p95) | 50-run `CPUExecutionProvider` benchmark |
+| **CPU Inference Latency (PyTorch)** | **5.11 ms** mean (`3.64 ms` median, `11.90 ms` p95) | 50-run CPU forward pass (bit-exact with FP32 ONNX) |
+| **Backend Services** | FastAPI REST API (`:8000`) + Static Dashboard (`:8081`) | `src/api.py`, `src/dashboard/server.py` |
+
+#### Chemistry Verification Matrix (`pytest -v tests/` — `2 passed, 1 xfailed`)
+
+| Chemistry | MAE (%) | RMSE (%) | Accuracy (`100 - MAE`) | Status |
+|---|---:|---:|---:|---|
+| **NMC (`LiNiMnCoO2`)** | **5.58%** | **6.17%** | **94.4%** | **PASSED** (`>80%`) |
+| **Na-ion** | **11.92%** | **14.44%** | **88.1%** | **PASSED** (`>80%`, after `ChemistryType.NA_ION` enum fix) |
+| **LFP (`LiFePO4`)** | **23.55%** | **29.09%** | **76.5%** | **XFAIL** (`strict=True`, known linear-proxy limitation vs. LFP knee curve) |
+
+#### Matched-Schema ONNX Validation (`python scripts/evaluate_accuracy.py`)
+
+Evaluated on **5,000** leak-free chronological validation windows (`train=93,348`, `val=10,375`, `gap=31`, `overlap=0`) from `data/processed/toyota_batches` (`1,622/1,775` locally hydrated batches, `153` cloud-only skipped, train-fit min-max scaling) using the `[v, i, t, soc, capacity_fade]` schema and `rul = 1 - mean(ch4)` target formula from `scripts/train_universal.py`:
+
+| Metric | Verified Value |
 |---|---|
-| **RAGAS Evaluation** | Faithfulness: **0.89** · Answer Relevancy: **0.84** |
-| **NPU Inference Latency** | Avg: **< 15ms** · P99: **< 25ms** |
-| **Throughput** | **~780 inferences/sec** on RyzenAIExecutionProvider |
-| **RAM Usage** | ~500 MB peak during stress test |
-| **LLM GPU Offload** | **5.17 GB / 6 GB VRAM** (92%) on RTX 3050 |
-| **Lifecycle Test** | Full Ingest → NPU → Vector Search → Ollama loop verified air-gapped |
-| **System Status** | ✅ **OPERATIONAL** |
+| **R² Score** | **97.17%** |
+| **MAE** | **0.20% points** |
+| **RMSE** | **0.26% points** |
+| **Accuracy (`100 - MAE`)** | **99.80%** |
+| **Mean CPU Latency** | **1.20 ms / window** |
+
+> **Note:** This confirms `onnx/cnn_lstm_universal_quantized.onnx` matches its PyTorch checkpoint (`best_val_mae=0.002712` / `0.27%`) on the training target schema (`1 - mean(ch4)`). LFP accuracy above reflects the current universal model evaluated against a flat-plateau-then-cliff LFP degradation curve and requires dedicated non-linear LFP retraining.
 
 ---
 
-## Performance Benchmarks
+## Future Work / Hardware Roadmap
 
-| Metric | Value |
-|---|---|
-| **NPU Inference Latency** | ~5.6ms average / < 15ms P99 |
-| **NPU Throughput** | ~780 predictions/sec |
-| **LLM Diagnostic Latency** | 2–8s (Ollama on RTX 3050 GPU) |
-| **LLM VRAM Usage** | 5.17 GB (92% of RTX 3050) |
-| **Model Size (FP32)** | ~3.9 MB |
-| **Model Size (INT8)** | ~3.7 MB |
-| **API RUL Endpoint** | <50ms end-to-end |
-| **Full Diagnostic Pipeline** | 2–8s (includes vector search + LLM) |
-| **RAGAS Faithfulness** | 0.89 |
-| **RAGAS Answer Relevancy** | 0.84 |
-| **Telemetry Poll Rate** | 500ms (stable under LLM load) |
-| **Peak RAM** | ~500 MB |
+The following capabilities are **not yet implemented** in the current repository and are tracked for future releases:
+
+- **STM32VG Microcontroller Deployment (187 KB C-header export):** Static C-array weight/graph code generation for bare-metal MCU targets.
+- **60% Structured Pruning:** Channel/filter pruning to shrink the `1,030,593`-parameter `CNN_LSTM_Regressor` for ultra-low-SRAM MCUs.
+- **8-bit Quantization-Aware Training (QAT):** End-to-end fake-quantized training loop (current repo uses post-training INT8 static quantization via `vai_q_onnx`).
+- **Savitzky-Golay Smoothing Filter:** Signal denoising prior to differentiation.
+- **Incremental Capacity Analysis (ICA `dQ/dV`):** Differential capacity peak tracking for SEI/LAM degradation signatures.
+- **Voltage Time-Integrals:** Integral voltage-curve descriptors as physics-informed Health Indicators.
+- **Chemistry-Conditioned LFP Training:** Retraining with cell-level metadata and non-linear LFP plateau/knee-point curves.
 
 ---
 
